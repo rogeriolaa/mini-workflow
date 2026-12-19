@@ -1,6 +1,6 @@
 # Every Business Application Eventually Becomes a Workflow Engine
 
-### It starts with a status field. Then approvals, permissions, conditional transitions, and suddenly you're building a state machine without calling it one.
+### It starts with a status field. Then approvals, permissions, conditional transitions—and suddenly you're building a state machine without calling it one.
 
 ---
 
@@ -29,7 +29,7 @@ if (request.status === "pending") {
 
 It works.
 
-Then the business comes back with a new requirement.
+Then the business comes back with a new requirement:
 
 "Actually, requests over $10,000 need a director's approval."
 
@@ -41,7 +41,7 @@ A week later:
 
 Another condition.
 
-Then:
+Then the requirements keep coming:
 
 - The requester must not approve their own request.
 - Some requests need legal review.
@@ -56,15 +56,17 @@ But your application has become something else.
 
 **You've built a workflow engine. You just haven't extracted it yet.**
 
-Workflow logic rarely arrives as a big architectural decision. It grows organically, one `if` statement at a time, until the application is full of implicit state machines.
+This doesn't happen to every business application. A simple inventory screen or customer directory may remain CRUD forever. But when an application starts coordinating people, decisions, approvals, and handoffs, workflow logic tends to grow around the data.
 
-Let's look at how this happens, why it becomes painful, and how a small, zero-dependency TypeScript engine can turn that scattered logic into a first-class concept.
+It rarely arrives as a big architectural decision. It grows organically, one `if` statement at a time, until the application is full of implicit state machines.
+
+Let's look at how that happens, why it becomes painful, and how a small, zero-dependency TypeScript engine can turn that scattered logic into a first-class concept.
 
 ---
 
 ## 1. The status field is a trap
 
-With three states—`pending`, `approved`, `rejected`—a service method is clean and obvious:
+With three states—`pending`, `approved`, and `rejected`—a service method is clean and obvious:
 
 ```ts
 async function approveRequest(id: string) {
@@ -108,7 +110,9 @@ Now fast-forward six months: ten states, fifteen transitions, five roles, and a 
 
 Where does all that logic live? In the service layer? In controllers? In frontend button visibility? In database triggers?
 
-In most applications, the answer is **everywhere**. And once the same business process is split across four layers, every change becomes a game of whack-a-mole.
+In many applications, the answer is **everywhere**. And once the same business process is split across four layers, every change becomes a game of whack-a-mole.
+
+The problem isn't that `if` statements are inherently bad. The problem is that the rules describing one process no longer have one obvious home.
 
 ---
 
@@ -118,44 +122,38 @@ Developers describe business applications in terms of CRUD: create, read, update
 
 Business users don't think in CRUD. They think in processes.
 
-A purchase request isn't just a row you `PATCH`. It moves through a lifecycle—with states, transitions, conditions, actors, and required inputs. The same is true for a loan application, an insurance claim, an employee onboarding flow, or a support ticket. The entities change; the workflow mechanics barely do.
+A purchase request isn't just a row you `PATCH`. It moves through a lifecycle—with states, transitions, conditions, actors, and required inputs. The same is true for a loan application, an insurance claim, an employee onboarding flow, or a support ticket.
 
-And here's the part that catches teams off guard: **the complexity isn't in the states. It's in the transitions.**
+The entities change. The workflow mechanics often don't.
 
-Consider a purchase request that starts in `draft`, goes to `manager-review`, and then branches:
+And here's the part that catches teams off guard:
+
+**The complexity isn't in the states. It's in the transitions.**
+
+Consider a purchase request that starts in `draft` and moves to `manager-review`:
 
 - If the amount is within the manager's approval limit, they can approve it directly.
-- If the amount exceeds their limit, they must escalate it to `director-review`.
+- If it exceeds their limit, they must escalate it to `director-review`.
 - A manager can reject it—with a mandatory written reason.
-- If the director returns it, it goes back to the requester for corrections—and resubmitting restarts the review.
+- The director can approve it or return it to the requester for corrections.
+- Resubmitting a returned request sends it through review again.
 
-```text
-               ┌─────────────┐
-               │    DRAFT    │
-               └──────┬──────┘
-                      │ Submit
-                      ▼
-            ┌──────────────────┐
-     ┌─────▶│  MANAGER REVIEW  │─────┐
-     │      └────┬────────┬────┘     │ Reject (reason)
-     │           │        │          ▼
- Resubmit     <= limit  > limit   REJECTED
-     │           │        │
-     │           ▼        ▼
-     │       APPROVED  DIRECTOR
-     │                  REVIEW
-     │                 ┌──┴──┐
-     │                 │     │
-     │              Approve Return (reason)
-     │                 │     │
-     │                 ▼     ▼
-     │             APPROVED RETURNED
-     └─────────────────────────┘
+```mermaid
+flowchart TD
+    Draft["Draft"] -->|Submit| ManagerReview["Manager Review"]
+    ManagerReview -->|"<= approval limit"| Approved["Approved"]
+    ManagerReview -->|"> approval limit"| DirectorReview["Director Review"]
+    ManagerReview -->|"Reject (reason)"| Rejected["Rejected"]
+    DirectorReview -->|Approve| Approved
+    DirectorReview -->|"Return (reason)"| Returned["Returned for Corrections"]
+    Returned -->|Resubmit| ManagerReview
 ```
+
+The states are easy to list. The rules governing movement between them are where the complexity lives.
 
 When the business asks to insert a Legal Review step next month, or give Finance a different approval threshold, hardcoding those transitions into service methods gets expensive fast.
 
-The problem isn't that your code is messy. The problem is that your application has a **process definition**, and that definition is scattered across your codebase.
+The problem isn't simply that your code is messy. Your application has a **process definition**, and that definition is scattered across your codebase.
 
 ---
 
@@ -180,7 +178,7 @@ That's already cleaner than scattered `if` statements. The application no longer
 
 **But there's a catch.**
 
-The moment you want to store workflow definitions in a database, version them, or let an administrator edit them in a UI, JavaScript functions fall apart. You can't serialize a closure to JSON, and you definitely shouldn't `eval()` user-supplied code on your backend.
+The moment you want to store workflow definitions in a database, version them, or let an administrator edit them in a UI, JavaScript functions become a problem. You can't safely serialize a closure to JSON, and you definitely shouldn't `eval()` user-supplied code on your backend.
 
 Instead, represent conditions as declarative data with a small, controlled set of operators:
 
@@ -200,14 +198,13 @@ export type Condition =
   | { or: Condition[] };
 ```
 
-With that in place, the purchase approval workflow becomes a pure, JSON-serializable object—`purchaseApprovalV1` (showing the core manager review transitions below; `submit`, `director-*`, and `resubmit` follow the same shape in the full repo):
+With that in place, a workflow definition can be a pure, JSON-serializable object:
 
 ```ts
-export const purchaseApprovalV1: Omit<WorkflowDefinition, "version"> = {
+export const purchaseApprovalV1 = {
   id: "purchase-approval",
   name: "Purchase Approval",
   visibility: ["requester", "participants", "authorized-actors"],
-
   states: [
     { id: "draft", name: "Draft", type: "initial" },
     { id: "manager-review", name: "Manager Review", type: "intermediate" },
@@ -216,9 +213,7 @@ export const purchaseApprovalV1: Omit<WorkflowDefinition, "version"> = {
     { id: "approved", name: "Approved", type: "final" },
     { id: "rejected", name: "Rejected", type: "final" },
   ],
-
   transitions: [
-    // ... submit (draft -> manager-review)
     {
       id: "manager-approve",
       from: "manager-review",
@@ -263,48 +258,69 @@ export const purchaseApprovalV1: Omit<WorkflowDefinition, "version"> = {
         fields: [{ name: "reason", type: "textarea", required: true }],
       },
     },
-    // ... director-approve, director-return, resubmit
   ],
 };
 ```
 
-No `eval()`. No arbitrary code execution. Path resolution uses `Object.hasOwn` so prototype properties like `constructor` or `__proto__` can never be traversed. You can store the definition in a JSON column, validate it on publish, diff two versions of it, and evaluate its conditions in ~60 lines of TypeScript.
+This is an abbreviated example: the complete repository includes the `submit`, `director`, and `resubmit` transitions as well.
+
+No `eval()`. No arbitrary code execution. A carefully constrained path resolver can prevent traversal into prototype properties such as `constructor` or `__proto__`. Definitions can be validated before publication, stored as JSON, compared across versions, and evaluated by a small rule interpreter.
+
+There is an important boundary here: **declarative conditions are not a replacement for authorization.** They describe process rules. The backend must still establish the actor's identity, enforce access to the instance, and decide which data the actor is allowed to read or change. Never trust a client-supplied actor or role.
 
 ---
 
 ## 4. A workflow engine is more than a state machine
 
-At this point, a reasonable question comes up: *"Why not just use XState, Temporal, or Camunda?"*
+At this point, a reasonable question comes up:
 
-Each of those is a great tool, but they solve different problems:
+*"Why not just use XState, Temporal, or Camunda?"*
 
-| Tool | What it's built for | What it doesn't give you out of the box |
+They're all valuable tools, but they operate at different levels and come with different trade-offs.
+
+| Tool | A good fit for | Considerations for this use case |
 |---|---|---|
-| **XState** | Pure statechart logic (great in-memory foundation) | Row-level visibility, transition forms, audit trails, HTTP action discovery |
-| **Temporal** | Durable, distributed, long-running code execution | Human-in-the-loop approval UIs, non-dev config, role-based visibility |
-| **Camunda / BPMN** | Enterprise process orchestration | Lightweight integration—heavy operational overhead for a standard CRUD app |
-| **Domain Workflow Engine** | Human-driven business records moving through approvals | Not for distributed sagas or high-throughput background jobs |
+| **XState** | Modeling statecharts and state-driven application behavior | You still need to design persistence, business authorization, record visibility, forms, and audit integration. |
+| **Temporal** | Durable execution of long-running, distributed workflows | Its programming model and operational infrastructure may be more than a CRUD-oriented business application needs. |
+| **Camunda / BPMN** | Business process modeling and enterprise orchestration | Powerful process capabilities, with a larger platform and modeling footprint to operate. |
+| **A domain workflow engine** | Human-driven business records moving through approvals | You own the domain model, persistence integration, operational guarantees, and maintenance. |
 
-A state machine handles states and transitions. A business workflow engine has to handle four additional realities:
+This isn't a claim that the established tools cannot support authorization, human tasks, persistence, or audit trails. They can, often through their own extension points and surrounding architecture.
 
-1. **Authorization:** Not every user can execute every transition. Rules depend on roles, department membership, ownership, and approval limits—and must always be enforced on the backend.
-2. **Transition forms:** Rejecting a request requires a `reason`. The form schema belongs on the transition definition itself so the frontend can render it and the backend can validate it before changing state.
-3. **Visibility:** Who is even allowed to *see* a request? Reading a record is different from acting on it. A workflow definition can make this explicit with rules like `["requester", "participants", "authorized-actors"]`.
-4. **Concurrency & Auditability:** Two managers clicking "Approve" at the same time must not corrupt state, and every transition needs an immutable audit record of who did what, when, and with what form data.
+The question is whether you need a general-purpose orchestration platform—or a small domain component that gives ordinary business records an explicit lifecycle.
+
+A state machine handles states and transitions. A business workflow engine also has to account for four practical realities:
+
+1. **Authorization:** Not every user can execute every transition. Rules may depend on roles, department membership, ownership, and approval limits. These checks must be enforced on the backend.
+2. **Transition forms:** Rejecting a request may require a reason. The form schema belongs on the transition definition so the frontend can render it and the backend can validate it.
+3. **Visibility:** Who is allowed to see a request? Reading a record is different from acting on it. A user may be allowed to view a request without being allowed to approve it.
+4. **Concurrency and auditability:** Two managers clicking "Approve" at the same time must not corrupt state, and every successful transition should leave an auditable record of who did what, when, and with what input.
+
+Those requirements are not unique to a workflow engine. They're the domain concerns that appear once a business process becomes important enough to deserve an explicit model.
 
 ---
 
 ## 5. The frontend should not own the workflow
 
-One of the most common bugs in business apps happens when the frontend and backend both implement workflow rules.
+One of the most common sources of bugs in business applications is implementing workflow rules independently in the frontend and backend.
 
-The frontend checks `if (status === "manager-review" && user.role === "manager")` to render an Approve button. The backend checks the same rules—plus `amount <= approvalLimit`, which the frontend forgot to update last sprint.
+The frontend checks:
+
+```ts
+if (status === "manager-review" && user.role === "manager") {
+  showApproveButton();
+}
+```
+
+The backend checks the same rules—plus `amount <= approvalLimit`, which the frontend forgot to update last sprint.
 
 Now the two layers disagree. Users click buttons that fail with 403s, or valid actions never appear in the UI.
 
-Flip the model: **the backend owns the process; the frontend renders what the backend exposes.**
+Flip the model:
 
-When the frontend fetches a request, the engine returns an `InstanceView` containing the exact transitions available to *that specific actor right now* (instance fields trimmed below for brevity):
+**The backend owns the process. The frontend renders what the backend exposes.**
+
+When the frontend fetches a request, the engine returns an `InstanceView` containing the transitions available to that specific actor at that moment:
 
 ```json
 {
@@ -326,65 +342,46 @@ When the frontend fetches a request, the engine returns an `InstanceView` contai
       "to": "rejected",
       "requiresForm": true,
       "form": {
-        "fields": [{ "name": "reason", type: "textarea", required: true }]
+        "fields": [
+          { "name": "reason", "type": "textarea", "required": true }
+        ]
       }
     }
   ]
 }
 ```
 
-The UI doesn't need to know that Bob's approval limit is $10,000 or that the request is $15,000. It just renders the buttons the backend handed it—and when Bob clicks one, the backend validates everything again.
+The UI doesn't need to know that Bob's approval limit is $10,000 or that the request is $15,000. It renders the actions the backend returned.
+
+But **action discovery is a convenience, not a security boundary.** A client can modify requests, replay old payloads, or call an endpoint directly. When an action is submitted, the backend must load the current instance and workflow version, re-check authorization (and visibility where applicable), re-evaluate conditions, validate the form, and verify concurrency.
+
+The frontend can guide the user. It cannot grant permission.
 
 ---
 
 ## 6. Versioning: the problem that appears later
 
-Once workflows are data—and especially once admins can edit them—a harder question shows up:
+Once workflows are data—and especially once administrators can edit them—a harder question shows up:
 
 **What happens when a workflow changes while requests are already in flight?**
 
-Suppose `purchaseApprovalV1` goes `Manager Review → Director Review → Approved`.
+Suppose `purchaseApprovalV1` moves a request from Manager Review to Director Review and then to Approved.
 
-An administrator publishes `purchaseApprovalV2`, inserting a mandatory `Legal Review` step before final approval:
+An administrator publishes `purchaseApprovalV2`, inserting a mandatory Legal Review step before final approval.
 
-```ts
-export const purchaseApprovalV2: Omit<WorkflowDefinition, "version"> = {
-  ...purchaseApprovalV1,
-  states: [
-    ...purchaseApprovalV1.states,
-    { id: "legal-review", name: "Legal Review", type: "intermediate" },
-  ],
-  transitions: [
-    ...purchaseApprovalV1.transitions.filter((t) => t.id !== "director-approve"),
-    {
-      id: "director-to-legal",
-      from: "director-review",
-      to: "legal-review",
-      name: "Send to Legal",
-      allowedRoles: ["director"],
-    },
-    {
-      id: "legal-approve",
-      from: "legal-review",
-      to: "approved",
-      name: "Legal Approve",
-      allowedRoles: ["legal"],
-    },
-  ],
-};
-```
+What should happen to a request currently sitting in Director Review?
 
-What should happen to a request currently sitting in `Director Review`?
+The safest default for this kind of system is **immutable, versioned definitions**:
 
-The safest default is **immutable versioned definitions**:
-
-- Publishing a change creates a new version (`v2`). `v1` is never mutated.
-- Every `WorkflowInstance` pins the `workflowVersion` it was created under.
-- New requests automatically start on the latest version (`v2`).
-- In-flight requests finish on `v1` unless you explicitly migrate them.
+- Publishing a change creates a new version (`v2`). Version `v1` is never mutated.
+- Every workflow instance is pinned to the version it was created under.
+- New requests automatically start on the latest published version.
+- In-flight requests continue on their original version unless an explicit migration is performed.
 
 ```ts
-export interface WorkflowInstance<TData extends Record<string, unknown> = Record<string, unknown>> {
+export interface WorkflowInstance<
+  TData extends Record<string, unknown> = Record<string, unknown>
+> {
   id: string;
   workflowId: string;
   workflowVersion: number;
@@ -398,28 +395,34 @@ export interface WorkflowInstance<TData extends Record<string, unknown> = Record
 }
 ```
 
-Months later, when an auditor asks why a request bypassed Legal Review, the answer is right there in the record: it ran on `v1`.
+This policy makes the behavior predictable. Publishing a new definition doesn't silently change the rules halfway through an existing request.
+
+Migration is a separate business operation. It needs explicit mapping and validation: what happens if the current state no longer exists? Are the new required fields present? Does the new version introduce an approval that the old request never received? A migration should be auditable, not an accidental side effect of publishing.
+
+Months later, when an auditor asks why a request bypassed Legal Review, the answer is available in the record: it ran on `v1`, which did not contain that step.
 
 ---
 
 ## 7. What we built: a minimal TypeScript workflow engine
 
-To prove this doesn't require a massive framework, I built **`mini-workflow`**—a zero-dependency TypeScript engine in ~340 lines for the engine itself (~520 lines total including types and the declarative condition evaluator).
+To prove this doesn't require a massive framework, I built **[mini-workflow](https://github.com/rogeriolaa/mini-workflow)**—a zero-dependency TypeScript engine with roughly 340 lines in the engine itself, or about 520 lines including types and the declarative condition evaluator.
 
 It exposes four main operations:
 
 - `publishDefinition(def)` — validates states, transitions, and final-state invariants, then publishes an immutable version.
 - `startInstance(workflowId, actor, data)` — pins the latest version and starts at the initial state.
 - `getInstanceView(instanceId, actor)` — enforces visibility rules and computes `availableTransitions`.
-- `executeTransition(instanceId, transitionId, actor, { expectedRevision, formData })` — runs a single, predictable 5-step pipeline:
+- `executeTransition(instanceId, transitionId, actor, { expectedRevision, formData })` — executes a transition through a predictable pipeline.
+
+The core of that pipeline looks like this:
 
 ```ts
-// 1. Optimistic concurrency check
+// 1. Check optimistic concurrency
 if (instance.revision !== options.expectedRevision) {
   throw new WorkflowError("CONCURRENCY_CONFLICT", "...");
 }
 
-// 2. Locate valid transition from current state
+// 2. Find a transition from the current state
 const transition = definition.transitions.find(
   (t) => t.id === transitionId && t.from === instance.currentState
 );
@@ -427,53 +430,79 @@ if (!transition) {
   throw new WorkflowError("INVALID_TRANSITION", "...");
 }
 
-// 3. Authorize actor + evaluate declarative conditions
+// 3. Authorize the actor and evaluate declarative conditions
 if (!this.canExecuteTransition(transition, instance, actor)) {
   throw new WorkflowError("UNAUTHORIZED", "...");
 }
 
-// 4. Validate transition form payload if required
+// 4. Validate the transition form payload
 if (transition.form) {
   this.validateForm(transition.form, options.formData);
 }
 
-// 5. Apply state change + append immutable audit record
+// 5. Apply the state change and append an audit record
 instance.currentState = transition.to;
 instance.revision += 1;
 instance.history.push(auditEntry);
 ```
 
-Here is the end-to-end scenario in `src/demo.ts` using `purchaseApprovalV1` and `purchaseApprovalV2`:
+The ordering matters. A transition is not just a status update. It is a command that must be validated against the current version of the process, the current state of the instance, the actor's permissions, the required input, and the expected revision.
+
+Here's a simplified version of the end-to-end scenario from `src/demo.ts`:
 
 ```ts
 type PurchaseData = { title: string; amount: number };
 
 const engine = new WorkflowEngine();
 
-const alice: Actor = { id: "alice", roles: ["requester"], department: "engineering" };
-const bob: Actor = { id: "bob", roles: ["manager"], department: "engineering", approvalLimit: 10_000 };
-const carol: Actor = { id: "carol", roles: ["manager"], department: "finance", approvalLimit: 10_000 };
-const diana: Actor = { id: "diana", roles: ["director"], department: "executive" };
+const alice: Actor = {
+  id: "alice",
+  roles: ["requester"],
+  department: "engineering",
+};
+const bob: Actor = {
+  id: "bob",
+  roles: ["manager"],
+  department: "engineering",
+  approvalLimit: 10_000,
+};
+const carol: Actor = {
+  id: "carol",
+  roles: ["manager"],
+  department: "finance",
+  approvalLimit: 10_000,
+};
+const diana: Actor = {
+  id: "diana",
+  roles: ["director"],
+  department: "executive",
+};
 
 // Publish v1 and start a $15,000 request
 engine.publishDefinition(purchaseApprovalV1);
 
-let request = engine.startInstance<PurchaseData>("purchase-approval", alice, {
-  title: "GPU Cluster Upgrade",
-  amount: 15_000,
-});
+let request = engine.startInstance<PurchaseData>(
+  "purchase-approval",
+  alice,
+  { title: "GPU Cluster Upgrade", amount: 15_000 }
+);
 
 // Alice submits
-({ instance: request } = engine.executeTransition<PurchaseData>(request.id, "submit", alice, {
-  expectedRevision: request.revision,
-}));
+({ instance: request } = engine.executeTransition<PurchaseData>(
+  request.id,
+  "submit",
+  alice,
+  { expectedRevision: request.revision }
+));
 
-// Backend computes what Bob can do (his limit is $10k, request is $15k)
+// Ask what Bob can do
 const bobView = engine.getInstanceView<PurchaseData>(request.id, bob);
-// -> ["escalate (form: false)", "manager-reject (form: true)"]
+// bobView.availableTransitions.map((t) => t.id) -> ["escalate", "manager-reject"]
 ```
 
-Running `npm run demo` ([full code on GitHub](https://github.com/rogeriolaa/mini-workflow)) exercises every piece of the architecture—action discovery, department visibility, form validation, optimistic concurrency, live versioning, and audit logging:
+Running `npm run demo` exercises action discovery, department visibility, form validation, optimistic concurrency, version publishing, and audit logging.
+
+The demo output includes results like these:
 
 ```text
 Published purchase-approval v1
@@ -497,44 +526,65 @@ Audit History for Alice's Request:
   [2026-12-19T19:47:06.599Z] diana: director-review --(director-approve)--> approved
 ```
 
-Notice what didn't require a single `if (status === ...)` in application code: Bob never even saw the `manager-approve` option because the declarative condition evaluated `15_000 <= 10_000` as `false`. Carol from Finance was blocked from viewing the record. A stale browser tab submitting `revision: 2` was rejected cleanly. And publishing `v2` mid-flight didn't break Diana's approval of Alice's `v1` request.
+Notice what didn't require a separate `if (status === ...)` in application code: Bob never saw the `manager-approve` option because the declarative condition evaluated `15_000 <= 10_000` as `false`. Carol from Finance could not view Alice's request. A stale browser tab was rejected by the revision check. And publishing `v2` did not silently change Diana's approval process for Alice's existing `v1` request.
 
-> **From in-memory to production SQL:** `mini-workflow` stores definitions and instances in `Map`s to keep the example dependency-free, but the exact same contract maps cleanly to Postgres or any relational database. Inside a single transaction, `executeTransition` runs `UPDATE workflow_instances SET current_state = $1, revision = revision + 1 WHERE id = $2 AND revision = $3`—if zero rows are affected, throw `CONCURRENCY_CONFLICT`—followed by an `INSERT INTO workflow_audit_entries`. Definitions live in a `(workflow_id, version, definition_json)` table.
+### What this demo does—and doesn't—prove
+
+The engine uses in-memory `Map`s to keep the example dependency-free and focused on the workflow model. That makes it useful for demonstrating the contract, but it is not a production persistence layer.
+
+In a SQL-backed implementation, the state update and audit insert must happen in one database transaction. Optimistic concurrency can be enforced with a conditional update:
+
+```sql
+UPDATE workflow_instances
+SET current_state = $1, revision = revision + 1
+WHERE id = $2 AND revision = $3;
+```
+
+If no row is updated, the caller used a stale revision and the operation should fail with a concurrency conflict. The audit entry must be inserted in the same transaction; otherwise, the state could change without a corresponding audit record, or vice versa.
+
+A production integration should also consider idempotency for retried requests, database constraints, durable event delivery if events are emitted, authorization at the data-access boundary, and operational monitoring. Those are integration responsibilities, not things an in-memory demo can guarantee.
+
+The repository is an experiment in making workflow behavior explicit—not a claim that a few hundred lines replace a full orchestration platform.
 
 ---
 
 ## 8. The trade-off: when is this overkill?
 
-If every business application eventually becomes a workflow engine, should every app start with one on day one?
+If business applications often grow workflow behavior, should every app start with a workflow engine on day one?
 
 No.
 
-Abstractions have a cost, and a generic engine is the wrong tool for a simple problem. Here is a practical rule of thumb:
+Abstractions have a cost, and a generic engine is the wrong tool for a simple problem.
 
-- **Keep a `status` field** if you have fewer than 4 states, 1–2 roles, and transitions that rarely change. Hardcoding it is simpler, faster to read, and easier to debug.
-- **Extract a workflow engine** when you hit **at least two** of these:
+A practical rule of thumb:
+
+- **Keep a `status` field** if you have a handful of states, one or two roles, and transitions that rarely change. Hardcoding the behavior is simpler, easier to read, and easier to debug.
+- **Consider extracting a workflow engine** when several of these begin to appear:
   - Multi-role approvals with conditional routing.
-  - Visibility rules that depend on workflow state or department.
+  - Visibility rules that depend on workflow state, ownership, or department.
   - Mandatory audit trails for compliance or debugging.
-  - Business stakeholders asking to tweak approval rules without a code deploy.
-  - Multiple modules or apps re-implementing the same approval mechanics.
+  - Business stakeholders asking to change process rules without a code deployment.
+  - Multiple modules or applications re-implementing the same approval mechanics.
+  - Requests that remain open while workflow definitions evolve.
 
-The goal isn't to build a universal framework up front. It's to recognize the inflection point—after the pain is real, and before the rules are buried under hundreds of conditional branches.
+Don't build a universal framework because you might need one someday. Extract the concept when the process has become important enough—and complicated enough—that it deserves a single, explicit model.
 
 ---
 
-## Conclusion: CRUD is the interface. The workflow is the application.
+## Conclusion: CRUD is the interface. The workflow is the behavior.
 
-We've spent a lot of time modeling business software around database tables and CRUD endpoints.
+We've spent decades modeling business software around database tables and CRUD endpoints.
 
-The data matters. But in most serious business applications, the real behavior lives in how that data moves through states, who is allowed to move it, what conditions must hold, and what happens next.
+The data matters. But in many serious business applications, the behavior lives in how that data moves through states, who is allowed to move it, what conditions must hold, and what happens next.
 
 When that logic starts leaking across controllers, services, frontend components, and database triggers, stop treating it as incidental application code. Make the workflow a first-class concept.
 
-**We don't build workflow engines. We accidentally grow them inside our business applications.**
+**We don't always set out to build workflow engines. We often grow them accidentally inside our business applications.**
 
-Perhaps it's time to build them deliberately.
+Perhaps it's time to recognize them—and build them deliberately.
 
 ---
 
-*At what point in your own projects did a simple `status` field turn into an accidental workflow engine? Would you extract a lightweight engine like this, or reach for an off-the-shelf tool?*
+*If your application has 15 statuses, 30 conditional transitions, role-based permissions, and an audit trail, are you still building a CRUD application? Or are you just refusing to admit you've built a workflow engine?*
+
+Repository: [github.com/rogeriolaa/mini-workflow](https://github.com/rogeriolaa/mini-workflow)
